@@ -87,7 +87,7 @@ Find a window's class with `hyprctl clients | grep class`, then run `recmode lis
 
 - Browsers show only the **active tab** in the window title. A bank tab in the background is not detected; a bank tab in front is.
 - `CLEAN_LOOK` restores your look with `hyprctl reload`, which also resets other settings you changed live with `hyprctl`. Set `CLEAN_LOOK=0` if you do that.
-- Hidden windows live on `special:recmode`. If something goes wrong, `recmode show` or `hyprctl dispatch togglespecialworkspace recmode` brings them back.
+- Hidden windows live on `special:recmode`. If something goes wrong, `recmode show` brings them back (or open the special workspace `recmode` yourself).
 
 ## License
 
