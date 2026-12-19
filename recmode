@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# recmode — one switch to make your Hyprland desktop safe to record or share.
+#
+#   recmode on       hide private windows, silence notifications, keep screen awake
+#   recmode off      put everything back exactly where it was
+#   recmode toggle   on <-> off (bind this to a key)
+#   recmode status   print "on" or "off"
+#   recmode list     show which open windows would be hidden (dry run)
+#   recmode show     bring hidden windows back without leaving recording mode
+#   recmode config   print the config path (creates it from defaults if missing)
+#
+# https://github.com/IBazsecI/recmode · MIT License
+
+set -euo pipefail
+
+VERSION="0.1.0"
+SPECIAL="special:recmode"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/recmode"
+CONFIG_FILE="$CONFIG_DIR/config.sh"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/recmode"
+ACTIVE="$STATE_DIR/active"
+HIDDEN="$STATE_DIR/hidden.tsv"
+DND_BACKEND="$STATE_DIR/dnd-backend"
+INHIBIT_PID="$STATE_DIR/inhibit.pid"
+WATCH_PID="$STATE_DIR/watch.pid"
+
+# ---------------------------------------------------------------- defaults
+# Override any of these in ~/.config/recmode/config.sh
+HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|signal|org\.telegram\.desktop|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
+HIDE_TITLE_REGEX='(gmail|inbox|outlook|proton mail|whatsapp|messenger|1password|bitwarden|online banking|revolut|paypal)'
+HIDE_WINDOWS=1      # move matching windows out of sight
+WATCH=1             # also hide matching windows that open (or change title) while recording
+DND=1               # silence notifications
+STAY_AWAKE=1        # block screen lock / sleep while recording
+CLEAN_LOOK=1        # roomier gaps + rounding for nicer footage
+GAPS_IN=10
+GAPS_OUT=32
+ROUNDING=16
+NOTIFY=1            # show a short notification when switching
+ON_HOOK=''          # extra shell command to run after turning on
+OFF_HOOK=''         # extra shell command to run after turning off
+
+# shellcheck source=/dev/null
+[[ -f $CONFIG_FILE ]] && source "$CONFIG_FILE"
+
+# ---------------------------------------------------------------- helpers
+die()  { echo "recmode: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+notify() {
+  [[ $NOTIFY == 1 ]] || return 0
+  have notify-send && notify-send -a recmode -u low "$1" "${2:-}" 2>/dev/null || true
+}
+
+need_hyprland() {
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || die "Hyprland is not running (HYPRLAND_INSTANCE_SIGNATURE is empty)"
+  have hyprctl || die "hyprctl not found"
+  have jq || die "jq is required (install it with your package manager)"
+}
+
+# Hyprland 0.55+ can run a Lua config; it then expects Lua for dispatches and options.
+LUA_MODE=""
+lua_mode() {
+  if [[ -z $LUA_MODE ]]; then
+    if [[ $(hyprctl eval 'local _ = 1' 2>/dev/null) == ok* ]]; then LUA_MODE=1; else LUA_MODE=0; fi
+  fi
+  [[ $LUA_MODE == 1 ]]
+}
+
+# move_window <address> <workspace-name>
+move_window() {
+  local addr=$1 ws=$2
+  if lua_mode; then
+    ws=${ws//\\/\\\\}; ws=${ws//\"/\\\"}
+    hyprctl eval "hl.dispatch(hl.dsp.window.move({ workspace = \"$ws\", follow = false, window = \"address:$addr\" }))" >/dev/null
+  else
+    hyprctl dispatch movetoworkspacesilent "$ws,address:$addr" >/dev/null
+  fi
+}
+
+# Print "address<TAB>workspace<TAB>class<TAB>title" for every window that matches the rules.
+matching_windows() {
+  hyprctl clients -j | jq -r \
+    --arg c "$HIDE_CLASS_REGEX" --arg t "$HIDE_TITLE_REGEX" --arg s "$SPECIAL" '
+    .[]
+    | select(.workspace.name != $s)
+    | select( (($c != "") and ((.class // "") | test($c; "i")))
+           or (($t != "") and ((.title // "") | test($t; "i"))) )
+    | [.address, .workspace.name, .class, (.title | gsub("[\t\n]"; " "))] | @tsv'
+}
+
+hide_window() { # <address> <workspace> [class] [title]
+  local addr=$1 ws=$2
+  grep -q "^${addr}"$'\t' "$HIDDEN" 2>/dev/null && return 0
+  printf '%s\t%s\n' "$addr" "$ws" >>"$HIDDEN"
+  move_window "$addr" "$SPECIAL"
+}
+
+hide_all() {
+  local addr ws _rest
+  while IFS=$'\t' read -r addr ws _rest; do
+    [[ -n $addr ]] && hide_window "$addr" "$ws"
+  done < <(matching_windows)
+}
+
+restore_all() {
+  [[ -s $HIDDEN ]] || { rm -f "$HIDDEN"; return 0; }
+  local open addr ws
+  open=$(hyprctl clients -j | jq -r --arg s "$SPECIAL" '.[] | select(.workspace.name == $s) | .address')
+  while IFS=$'\t' read -r addr ws; do
+    [[ -n $addr ]] || continue
+    grep -qx "$addr" <<<"$open" && move_window "$addr" "$ws"
+  done <"$HIDDEN"
+  rm -f "$HIDDEN"
+}
+
+# ---------------------------------------------------------------- notifications
+dnd_on() {
+  local b=""
+  if   have omarchy-shell && omarchy-shell -q notifications setDnd true 2>/dev/null; then b=omarchy
+  elif have makoctl      && makoctl mode -a do-not-disturb >/dev/null 2>&1;        then b=mako
+  elif have swaync-client && swaync-client -dn >/dev/null 2>&1;                    then b=swaync
+  elif have dunstctl     && dunstctl set-paused true 2>/dev/null;                  then b=dunst
+  elif have fnottctl     && fnottctl pause 2>/dev/null;                            then b=fnott
+  fi
+  [[ -n $b ]] && echo "$b" >"$DND_BACKEND"
+  return 0
+}
+
+dnd_off() {
+  [[ -f $DND_BACKEND ]] || return 0
+  case $(<"$DND_BACKEND") in
+    omarchy) omarchy-shell -q notifications setDnd false 2>/dev/null ;;
+    mako)    makoctl mode -r do-not-disturb >/dev/null 2>&1 ;;
+    swaync)  swaync-client -df >/dev/null 2>&1 ;;
+    dunst)   dunstctl set-paused false 2>/dev/null ;;
+    fnott)   fnottctl unpause 2>/dev/null ;;
+  esac || true
+  rm -f "$DND_BACKEND"
+}
+
+# ---------------------------------------------------------------- stay awake
+awake_on() {
+  have systemd-inhibit || return 0
+  setsid systemd-inhibit --what=idle:sleep --who=recmode --why="Recording in progress" \
+    sleep infinity >/dev/null 2>&1 &
+  echo $! >"$INHIBIT_PID"
+}
+
+kill_pidfile() { # <pidfile>
+  [[ -f $1 ]] || return 0
+  local pid; pid=$(<"$1")
+  [[ $pid =~ ^[0-9]+$ ]] && kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+  rm -f "$1"
+}
+
+# ---------------------------------------------------------------- look
+look_on() {
+  if lua_mode; then
+    hyprctl eval "hl.config({ general = { gaps_in = $GAPS_IN, gaps_out = $GAPS_OUT }, decoration = { rounding = $ROUNDING } })" >/dev/null
+  else
+    hyprctl --batch "keyword general:gaps_in $GAPS_IN; keyword general:gaps_out $GAPS_OUT; keyword decoration:rounding $ROUNDING" >/dev/null
+  fi
+}
+
+look_off() { hyprctl reload >/dev/null; }
+
+# ---------------------------------------------------------------- watcher
+# Listens to Hyprland's event socket and hides private windows that appear while recording.
+watch_loop() {
+  local sock="${XDG_RUNTIME_DIR:-/run/user/$UID}/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+  [[ -S $sock ]] || return 0
+  have socat || return 0
+  socat -U - "UNIX-CONNECT:$sock" | while IFS= read -r line; do
+    case $line in
+      openwindow\>\>*|windowtitlev2\>\>*) hide_all ;;
+    esac
+  done
+}
+
+watch_on() {
+  [[ $WATCH == 1 && $HIDE_WINDOWS == 1 ]] || return 0
+  have socat || return 0
+  setsid "$0" __watch >/dev/null 2>&1 &
+  echo $! >"$WATCH_PID"
+}
+
+# ---------------------------------------------------------------- commands
+cmd_on() {
+  [[ -f $ACTIVE ]] && { echo "recmode is already on"; return 0; }
+  mkdir -p "$STATE_DIR"
+  : >"$ACTIVE"
+  notify "Recording mode ON" "Private windows hidden · notifications silenced"
+  [[ $HIDE_WINDOWS == 1 ]] && hide_all
+  [[ $CLEAN_LOOK == 1 ]]   && look_on
+  [[ $STAY_AWAKE == 1 ]]   && awake_on
+  watch_on
+  [[ $DND == 1 ]] && { sleep 1; dnd_on; }   # let the "ON" notification show first
+  [[ -n $ON_HOOK ]] && bash -c "$ON_HOOK" || true
+  local n=0; [[ -f $HIDDEN ]] && n=$(wc -l <"$HIDDEN")
+  echo "recmode on — $n window(s) hidden"
+}
+
+cmd_off() {
+  [[ -f $ACTIVE ]] || { echo "recmode is already off"; return 0; }
+  kill_pidfile "$WATCH_PID"
+  restore_all
+  [[ $CLEAN_LOOK == 1 ]] && look_off
+  kill_pidfile "$INHIBIT_PID"
+  dnd_off
+  rm -f "$ACTIVE"
+  [[ -n $OFF_HOOK ]] && bash -c "$OFF_HOOK" || true
+  notify "Recording mode OFF" "Everything is back where it was"
+  echo "recmode off"
+}
+
+cmd_list() {
+  local out; out=$(matching_windows)
+  if [[ -z $out ]]; then echo "No open window matches your rules."; return 0; fi
+  echo "These windows would be hidden:"
+  awk -F'\t' '{ printf "  %-28s ws %-8s %s\n", $3, $2, substr($4, 1, 60) }' <<<"$out"
+}
+
+cmd_config() {
+  if [[ ! -f $CONFIG_FILE ]]; then
+    mkdir -p "$CONFIG_DIR"
+    local src; src="$(dirname "$(readlink -f "$0")")/config.example.sh"
+    if [[ -f $src ]]; then cp "$src" "$CONFIG_FILE"
+    elif [[ -f $HOME/.local/share/recmode/config.example.sh ]]; then cp "$HOME/.local/share/recmode/config.example.sh" "$CONFIG_FILE"
+    elif [[ -f /usr/share/recmode/config.example.sh ]]; then cp /usr/share/recmode/config.example.sh "$CONFIG_FILE"
+    else die "config.example.sh not found; create $CONFIG_FILE by hand"
+    fi
+  fi
+  echo "$CONFIG_FILE"
+}
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-toggle}" in
+  on)      need_hyprland; cmd_on ;;
+  off)     need_hyprland; cmd_off ;;
+  toggle)  need_hyprland; if [[ -f $ACTIVE ]]; then cmd_off; else cmd_on; fi ;;
+  status)  [[ -f $ACTIVE ]] && echo on || echo off ;;
+  list)    need_hyprland; cmd_list ;;
+  show)    need_hyprland; kill_pidfile "$WATCH_PID"; restore_all; echo "hidden windows restored — recmode is $( [[ -f $ACTIVE ]] && echo still on || echo off )" ;;
+  config)  cmd_config ;;
+  __watch) need_hyprland; watch_loop ;;
+  -v|--version|version) echo "recmode $VERSION" ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac
