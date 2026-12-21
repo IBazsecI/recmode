@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 SPECIAL="special:recmode"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/recmode"
@@ -27,7 +27,7 @@ WATCH_PID="$STATE_DIR/watch.pid"
 
 # ---------------------------------------------------------------- defaults
 # Override any of these in ~/.config/recmode/config.sh
-HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|signal|org\.telegram\.desktop|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
+HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|signal|org\.telegram\.desktop([._].*)?|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
 HIDE_TITLE_REGEX='(gmail|inbox|outlook|proton mail|whatsapp|messenger|1password|bitwarden|online banking|revolut|paypal)'
 HIDE_WINDOWS=1      # move matching windows out of sight
 WATCH=1             # also hide matching windows that open (or change title) while recording

@@ -3,7 +3,7 @@
 
 # Windows whose class matches this regex get hidden (case-insensitive).
 # Find a window's class with: hyprctl clients | grep class
-HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|signal|org\.telegram\.desktop|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
+HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|signal|org\.telegram\.desktop([._].*)?|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
 
 # Windows whose title matches this regex get hidden too.
 # Browsers put the current tab's title in the window title, so this catches
