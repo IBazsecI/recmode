@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""recmode-mask: blacks out private text in the recording, not on your screen.
+
+  * Every visible window is read (screen capture + Tesseract OCR) on this machine.
+  * Your words (~/.config/recmode/words.txt), email addresses, card numbers (Luhn-checked),
+    IBANs and phone numbers become dark boxes.
+  * The boxes are drawn only inside OBS: a browser source ("recmode mask") on top of your
+    screen capture loads http://127.0.0.1:47823/ from this program. Your own screen is untouched.
+  * Through obs-websocket it finds which OBS capture shows which monitor and where it sits
+    on the canvas, and adds the browser source to the current scene if it is missing.
+  * A new window is fully covered in the recording until it has been read once. A window that
+    showed private text and then changes a lot (scroll, new mail) is covered again until re-read.
+
+Nothing leaves the machine.
+"""
+import base64
+import concurrent.futures as cf
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config", "recmode")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or HOME + "/.local/state", "recmode")
+WORDS_FILE = os.path.join(CONF, "words.txt")
+OBS_WS_CONF = os.path.join(HOME, ".config/obs-studio/plugin_config/obs-websocket/config.json")
+
+
+def env(name, default):
+    return os.environ.get(name, default)
+
+
+SKIP_CLASS = re.compile(env("RECMODE_MASK_SKIP_CLASS", r"^$"), re.I)
+INTERVAL = float(env("RECMODE_MASK_INTERVAL", "0.15"))
+OCR_SCALE = float(env("RECMODE_MASK_OCR_SCALE", "2"))
+BIG_CHANGE = float(env("RECMODE_MASK_BIG_CHANGE", "0.03"))
+PORT = int(env("RECMODE_MASK_PORT", "47823"))
+# Windows shown pixelated in the recording (you still see them normally): chats, mail...
+PIX_CLASS = env("RECMODE_PIXELATE_CLASS", "")
+PIX_TITLE = env("RECMODE_PIXELATE_TITLE", "")
+PIX_FACTOR = float(env("RECMODE_PIXELATE_FACTOR", "28"))   # 1 recorded block = this many screen pixels
+DELAY_MS = int(env("RECMODE_DELAY_MS", "300"))              # OBS shows the screen this late, so masks are in place first
+SOURCE_NAME = "recmode mask"
+DELAY_FILTER = "recmode delay"
+THUMB = 0.125
+PAD = 3
+
+EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+CARD = r"\b(?:\d[ -]?){12,18}\d\b"
+IBAN = r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b"
+PHONE = r"\+\d{1,3}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4}"
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ matching
+def fold(s):
+    s = unicodedata.normalize("NFKD", s.casefold().replace("ı", "i"))
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def luhn(d):
+    total, alt = 0, False
+    for ch in reversed(d):
+        n = int(ch)
+        if alt:
+            n = n * 2 - 9 if n > 4 else n * 2
+        total, alt = total + n, not alt
+    return total % 10 == 0
+
+
+class Matcher:
+    def __init__(self):
+        self.mtime = None
+        self.re = re.compile("|".join([EMAIL, IBAN, CARD, PHONE]), re.I)
+        self.words_re = None
+        self.reload()
+
+    def reload(self):
+        try:
+            m = os.path.getmtime(WORDS_FILE)
+        except OSError:
+            m = 0
+        if m == self.mtime:
+            return False
+        self.mtime = m
+        words = []
+        try:
+            with open(WORDS_FILE, encoding="utf-8") as f:
+                words = [fold(w.strip()) for w in f if len(w.strip()) >= 2 and not w.lstrip().startswith("#")]
+        except OSError:
+            pass
+        self.words_re = re.compile("|".join(re.escape(w) for w in words)) if words else None
+        return True
+
+    def spans(self, line):
+        out = []
+        for m in self.re.finditer(line):
+            s = m.group(0)
+            digits = re.sub(r"[ -]", "", s)
+            if re.fullmatch(r"[\d -]+", s) and 13 <= len(digits) <= 19 and not luhn(digits):
+                continue
+            out.append((m.start(), m.end()))
+        if self.words_re:
+            for m in self.words_re.finditer(fold(line)):
+                out.append((m.start(), m.end()))
+        return out
+
+
+# ------------------------------------------------------------------ capture + OCR
+def run(cmd, data=None, timeout=10):
+    try:
+        return subprocess.run(cmd, input=data, capture_output=True, timeout=timeout).stdout
+    except subprocess.SubprocessError:
+        return b""
+
+
+def hypr(what):
+    try:
+        return json.loads(run(["hyprctl", what, "-j"]) or b"[]")
+    except ValueError:
+        return []
+
+
+def ppm(raw):
+    """-> (w, h, rgb bytes) from a binary PPM."""
+    if not raw or not raw.startswith(b"P6"):
+        return None
+    parts = raw.split(b"\n", 3)
+    if len(parts) < 4:
+        return None
+    w, h = map(int, parts[1].split())
+    return w, h, parts[3]
+
+
+def monitor_thumb(name):
+    return ppm(run(["grim", "-s", str(THUMB), "-t", "ppm", "-o", name, "-"], timeout=3))
+
+
+def crop(img, x, y, w, h):
+    W, H, d = img
+    x0, y0 = max(0, int(x * THUMB)), max(0, int(y * THUMB))
+    x1, y1 = min(W, int((x + w) * THUMB)), min(H, int((y + h) * THUMB))
+    return b"".join(d[(r * W + x0) * 3:(r * W + x1) * 3] for r in range(y0, y1))
+
+
+def changed_share(a, b):
+    if a is None or b is None or len(a) != len(b) or not a:
+        return 1.0
+    diff = sum(1 for i in range(0, len(a), 3) if abs(a[i] - b[i]) > 24)
+    return diff / max(1, len(a) // 3)
+
+
+def pixelated(geom):
+    """A tiny PNG of the window: blown up in OBS it shows the layout and colors, never readable text."""
+    x, y, w, h = geom
+    return run(["grim", "-s", str(1 / PIX_FACTOR), "-t", "png", "-g", f"{x},{y} {w}x{h}", "-"], timeout=3) or None
+
+
+def is_pixelated(c):
+    cls, title = c.get("class") or "", c.get("title") or ""
+    return bool((PIX_CLASS and re.search(PIX_CLASS, cls, re.I)) or (PIX_TITLE and re.search(PIX_TITLE, title, re.I)))
+
+
+def ocr_boxes(geom, matcher):
+    """geom = (x, y, w, h) in global layout coords -> boxes relative to the window."""
+    x, y, w, h = geom
+    png = run(["grim", "-s", str(OCR_SCALE), "-t", "png", "-g", f"{x},{y} {w}x{h}", "-"], timeout=5)
+    if not png:
+        return None
+    tsv = run(["tesseract", "stdin", "stdout", "-l", env("RECMODE_MASK_LANG", "eng"), "--psm", "11", "tsv"],
+              data=png, timeout=20).decode("utf-8", "replace")
+    lines = {}
+    for row in tsv.splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) < 12 or c[0] != "5" or not c[11].strip():
+            continue
+        lines.setdefault((c[2], c[3], c[4]), []).append((int(c[6]), int(c[7]), int(c[8]), int(c[9]), c[11]))
+    boxes = []
+    k = OCR_SCALE
+    for words in lines.values():
+        words.sort(key=lambda t: t[0])
+        text, offs = "", []
+        for t in words:
+            if text:
+                text += " "
+            offs.append((len(text), len(text) + len(t[4])))
+            text += t[4]
+        for s, e in matcher.spans(text):
+            hit = [t for t, (a, b) in zip(words, offs) if a < e and b > s]
+            if hit:
+                x0 = min(t[0] for t in hit); y0 = min(t[1] for t in hit)
+                x1 = max(t[0] + t[2] for t in hit); y1 = max(t[1] + t[3] for t in hit)
+                boxes.append([x0 / k - PAD, y0 / k - PAD, (x1 - x0) / k + 2 * PAD, (y1 - y0) / k + 2 * PAD])
+    return boxes
+
+
+# ------------------------------------------------------------------ obs-websocket (v5) client
+class OBS:
+    """Tiny obs-websocket v5 client (stdlib only)."""
+
+    def __init__(self):
+        self.sock = None
+        self.buf = b""
+        self.rid = 0
+
+    def connect(self):
+        try:
+            with open(OBS_WS_CONF) as f:
+                conf = json.load(f)
+        except (OSError, ValueError):
+            return False
+        if not conf.get("server_enabled"):
+            return False
+        try:
+            s = socket.create_connection(("127.0.0.1", conf.get("server_port", 4455)), timeout=3)
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall((f"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                       f"Sec-WebSocket-Protocol: obswebsocket.json\r\n\r\n").encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = s.recv(1024)
+                if not chunk:
+                    return False
+                head += chunk
+            if b" 101 " not in head.split(b"\r\n")[0]:
+                return False
+            self.sock, self.buf = s, head.split(b"\r\n\r\n", 1)[1]
+            hello = self.recv()
+            ident = {"rpcVersion": 1, "eventSubscriptions": 0}
+            auth = (hello.get("d") or {}).get("authentication")
+            if auth:
+                pw = conf.get("server_password", "")
+                secret = base64.b64encode(hashlib.sha256((pw + auth["salt"]).encode()).digest()).decode()
+                ident["authentication"] = base64.b64encode(
+                    hashlib.sha256((secret + auth["challenge"]).encode()).digest()).decode()
+            self.send({"op": 1, "d": ident})
+            if self.recv().get("op") == 2:
+                log("obs: connected")
+                return True
+        except (OSError, ValueError):
+            pass
+        self.close()
+        return False
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError("obs closed the connection")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv(self):
+        data = b""
+        while True:
+            b0, b1 = self._read(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            payload = self._read(n)
+            op = b0 & 0x0F
+            if op == 9:
+                self._frame(10, payload)
+                continue
+            if op == 8:
+                raise OSError("obs closed the connection")
+            data += payload
+            if b0 & 0x80:
+                return json.loads(data)
+
+    def _frame(self, op, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | op])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send(self, obj):
+        self._frame(1, json.dumps(obj).encode())
+
+    def req(self, rtype, data=None):
+        self.rid += 1
+        rid = str(self.rid)
+        self.send({"op": 6, "d": {"requestType": rtype, "requestId": rid, "requestData": data or {}}})
+        while True:
+            m = self.recv()
+            if m.get("op") == 7 and m["d"].get("requestId") == rid:
+                if not m["d"]["requestStatus"].get("result"):
+                    return None
+                return m["d"].get("responseData") or {}
+
+
+def bmp_pixels(data_url):
+    """Decode the small BMP that OBS returns for GetSourceScreenshot -> (w, h, rgb)."""
+    raw = base64.b64decode(data_url.split(",", 1)[1])
+    off = struct.unpack("<I", raw[10:14])[0]
+    w, h = struct.unpack("<ii", raw[18:26])
+    bpp = struct.unpack("<H", raw[28:30])[0] // 8
+    stride = (w * bpp + 3) & ~3
+    rows = []
+    for r in range(abs(h)):
+        rr = abs(h) - 1 - r if h > 0 else r
+        line = raw[off + rr * stride: off + rr * stride + w * bpp]
+        rows.append(b"".join(bytes((line[i + 2], line[i + 1], line[i])) for i in range(0, len(line), bpp)))
+    return w, abs(h), b"".join(rows)
+
+
+class OBSLayout:
+    """Which OBS capture shows which monitor, and where it sits on the canvas."""
+
+    CAPTURE_KINDS = ("pipewire-screen-capture-source", "pipewire-desktop-capture-source",
+                     "xshm_input", "monitor_capture")
+
+    def __init__(self):
+        self.obs = OBS()
+        self.next_try = 0
+        self.places = []
+        self.mapping = {}
+        self.added_in = set()
+        self.delayed = set()
+        self.canvas = (1920, 1080)
+        self.connected = False
+
+    def refresh(self, mons):
+        if not self.obs.sock:
+            self.connected = False
+            if time.time() < self.next_try:
+                return
+            if not self.obs.connect():
+                self.next_try = time.time() + 5
+                return
+            self.connected = True
+        try:
+            self._refresh(mons)
+        except (OSError, ValueError, KeyError, TypeError, struct.error) as e:
+            log("obs:", e)
+            self.obs.close()
+
+    def _refresh(self, mons):
+        o = self.obs
+        v = o.req("GetVideoSettings") or {}
+        self.canvas = (v.get("baseWidth", 1920), v.get("baseHeight", 1080))
+        scene = (o.req("GetCurrentProgramScene") or {}).get("currentProgramSceneName")
+        if not scene:
+            return
+        items = (o.req("GetSceneItemList", {"sceneName": scene}) or {}).get("sceneItems", [])
+        if any(it.get("inputKind") in self.CAPTURE_KINDS for it in items):
+            self._ensure_source(scene, items)  # only scenes that show a screen need the mask
+        places = []
+        for it in items:
+            if not it.get("sceneItemEnabled") or it.get("inputKind") not in self.CAPTURE_KINDS:
+                continue
+            name = it["sourceName"]
+            mon = self.mapping.get(name) or self._identify(name, mons)
+            if not mon:
+                continue
+            self._ensure_delay(name)
+            t = (o.req("GetSceneItemTransform", {"sceneName": scene, "sceneItemId": it["sceneItemId"]})
+                 or {}).get("sceneItemTransform") or it.get("sceneItemTransform") or {}
+            places.append((mon, t.get("positionX", 0), t.get("positionY", 0), t.get("scaleX", 1),
+                           t.get("scaleY", 1), t.get("cropLeft", 0), t.get("cropTop", 0)))
+        self.places = places
+
+    def _ensure_delay(self, source):
+        if DELAY_MS <= 0 or source in self.delayed:
+            return
+        f = self.obs.req("GetSourceFilter", {"sourceName": source, "filterName": DELAY_FILTER})
+        if f is None:
+            self.obs.req("CreateSourceFilter", {"sourceName": source, "filterName": DELAY_FILTER,
+                                                "filterKind": "gpu_delay", "filterSettings": {"delay_ms": DELAY_MS}})
+        else:
+            self.obs.req("SetSourceFilterSettings", {"sourceName": source, "filterName": DELAY_FILTER,
+                                                     "filterSettings": {"delay_ms": DELAY_MS}})
+            self.obs.req("SetSourceFilterEnabled", {"sourceName": source, "filterName": DELAY_FILTER,
+                                                    "filterEnabled": True})
+        self.delayed.add(source)
+        log(f"obs: '{source}' is shown {DELAY_MS} ms late so the masks are always in place first")
+
+    def cleanup(self):
+        """Take our delay filters off again."""
+        if not self.obs.sock:
+            return
+        try:
+            for source in self.delayed:
+                self.obs.req("RemoveSourceFilter", {"sourceName": source, "filterName": DELAY_FILTER})
+        except (OSError, ValueError):
+            pass
+
+    def _identify(self, source, mons):
+        shot = self.obs.req("GetSourceScreenshot", {"sourceName": source, "imageFormat": "bmp",
+                                                     "imageWidth": 48, "imageHeight": 27})
+        if not shot:
+            return None
+        sw, sh, spx = bmp_pixels(shot["imageData"])
+        best, best_d = None, None
+        for m in mons:
+            img = ppm(run(["grim", "-s", str(48 / m["width"]), "-t", "ppm", "-o", m["name"], "-"], timeout=3))
+            if not img or (img[0], img[1]) != (sw, sh):
+                continue
+            d = sum(abs(a - b) for a, b in zip(spx, img[2])) / max(1, len(spx))
+            if best_d is None or d < best_d:
+                best, best_d = m["name"], d
+        if best:
+            self.mapping[source] = best
+            log(f"obs: '{source}' shows {best}")
+        return best
+
+    def _ensure_source(self, scene, items):
+        mine = [it for it in items if it["sourceName"] == SOURCE_NAME]
+        if mine:
+            top = max(it["sceneItemIndex"] for it in items)
+            if mine[0]["sceneItemIndex"] != top:
+                self.obs.req("SetSceneItemIndex", {"sceneName": scene, "sceneItemId": mine[0]["sceneItemId"],
+                                                   "sceneItemIndex": top})
+            if not mine[0].get("sceneItemEnabled"):
+                self.obs.req("SetSceneItemEnabled", {"sceneName": scene, "sceneItemId": mine[0]["sceneItemId"],
+                                                     "sceneItemEnabled": True})
+            return
+        if scene in self.added_in:
+            return
+        self.added_in.add(scene)
+        w, h = self.canvas
+        settings = {"url": f"http://127.0.0.1:{PORT}/", "width": w, "height": h, "fps_custom": True, "fps": 60,
+                    "reroute_audio": False, "shutdown": False, "restart_when_active": False,
+                    "css": "body { background: transparent !important; margin: 0; overflow: hidden; }"}
+        if self.obs.req("GetInputSettings", {"inputName": SOURCE_NAME}) is None:
+            r = self.obs.req("CreateInput", {"sceneName": scene, "inputName": SOURCE_NAME,
+                                             "inputKind": "browser_source", "inputSettings": settings})
+        else:
+            self.obs.req("SetInputSettings", {"inputName": SOURCE_NAME, "inputSettings": settings})
+            r = self.obs.req("CreateSceneItem", {"sceneName": scene, "sourceName": SOURCE_NAME})
+        if r is not None:
+            log(f"obs: added '{SOURCE_NAME}' to scene '{scene}'")
+
+    def to_canvas(self, boxes_by_monitor):
+        out = []
+        for mon, px, py, sx, sy, cl, ct in self.places:
+            for b in boxes_by_monitor.get(mon, []):
+                box = {"x": round(px + (b["x"] - cl) * sx), "y": round(py + (b["y"] - ct) * sy),
+                       "w": round(b["w"] * sx), "h": round(b["h"] * sy), "full": b.get("full", False)}
+                if b.get("img"):
+                    box["img"] = b["img"]
+                out.append(box)
+        return out
+
+
+# ------------------------------------------------------------------ the page OBS shows
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent;overflow:hidden}
+.b{position:absolute;background:#1b1b1b;border-radius:3px;overflow:hidden}
+.f{display:flex;align-items:center;justify-content:center;color:#d9d4cc;font:600 26px system-ui,sans-serif}
+.b img{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}
+</style></head><body><div id="r"></div><script>
+// Boxes come from recmode-mask. A pixelated box keeps showing its previous picture until the
+// next one has loaded, and is solid dark before the first one: never transparent.
+const r = document.getElementById('r'); let last = ''; const els = {};
+function place(b) {
+  let e = els[b.key];
+  if (!e) {
+    e = els[b.key] = document.createElement('div'); e.className = 'b';
+    e.label = document.createElement('span'); e.appendChild(e.label); r.appendChild(e);
+  }
+  e.style.cssText = `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px`;
+  const hasImg = !!e.querySelector('img');
+  e.classList.toggle('f', !!b.full && !hasImg);
+  e.label.textContent = b.full && !hasImg ? '🔒 Hidden by recmode' : '';
+  if (b.img && e.dataset.src !== b.img) {
+    e.dataset.src = b.img;
+    const i = new Image();
+    i.onload = () => {
+      e.querySelectorAll('img').forEach(o => o.remove());   // swap only once the new one is ready
+      e.appendChild(i); e.classList.remove('f'); e.label.textContent = '';
+    };
+    i.src = b.img;
+  }
+}
+async function tick() {
+  try {
+    const t = await (await fetch('/boxes', {cache: 'no-store'})).text();
+    if (t !== last) {
+      last = t; const d = JSON.parse(t); const keep = new Set();
+      for (const b of d.boxes) { place(b); keep.add(b.key); }
+      for (const k in els) if (!keep.has(k)) { els[k].remove(); delete els[k]; }
+    }
+  } catch (e) { /* recmode-mask gone: keep the last boxes, never unmask on an error */ }
+  setTimeout(tick, 30);
+}
+tick();</script></body></html>"""
+
+
+class Shared:
+    boxes = json.dumps({"boxes": []})
+    images = {}      # key -> png bytes
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/px/"):
+            key = self.path[4:].split(".", 1)[0]
+            body = Shared.images.get(key)
+            if not body:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Cache-Control", "max-age=60")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        is_boxes = self.path.startswith("/boxes")
+        body = (Shared.boxes if is_boxes else PAGE).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json" if is_boxes else "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+# ------------------------------------------------------------------ main loop
+class Win:
+    def __init__(self):
+        self.boxes = None        # None = not read yet -> covered
+        self.cover = True
+        self.pending = None
+        self.gen = 0
+        self.pending_gen = -1
+        self.dirty = True
+        self.thumb = None
+        self.mon = None
+        self.local = None
+        self.pix = False
+        self.ver = 0
+
+
+def hypr_events(wake):
+    """Wake the loop the moment Hyprland switches workspace, opens/moves/closes a window..."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "hypr", sig, ".socket2.sock")
+    while True:
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(path)
+            for line in s.makefile("r", errors="replace"):
+                if line.split(">>", 1)[0] in ("workspace", "workspacev2", "focusedmon", "focusedmonv2", "openwindow",
+                                               "closewindow", "movewindow", "movewindowv2", "activespecial",
+                                               "activespecialv2", "changefloatingmode", "fullscreen", "windowtitlev2"):
+                    wake.set()
+        except OSError:
+            time.sleep(1)
+
+
+def loop():
+    matcher = Matcher()
+    layout = OBSLayout()
+    wins = {}
+    pool = cf.ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) // 2))
+    last_obs = last_words = 0.0
+    wake = threading.Event()
+    threading.Thread(target=hypr_events, args=(wake,), daemon=True).start()
+    linger = {}      # canvas box key -> (box, expires): a box stays DELAY_MS after it is gone, because OBS
+                     # still shows the older picture for that long
+    hold = DELAY_MS / 1000 + 0.15
+
+    try:
+        while True:
+            now = time.time()
+            if now - last_words > 2:
+                if matcher.reload():
+                    for w in wins.values():
+                        w.dirty = True
+                last_words = now
+
+            mons = hypr("monitors")
+            if now - last_obs > 1:
+                layout.refresh(mons)
+                last_obs = now
+
+            visible = {m["activeWorkspace"]["id"] for m in mons} | {(m.get("specialWorkspace") or {}).get("id") for m in mons}
+            clients = [c for c in hypr("clients")
+                       if c.get("mapped") and not c.get("hidden") and c["workspace"]["id"] in visible
+                       and not SKIP_CLASS.search(c.get("class") or "")]
+            need_thumbs = any(not is_pixelated(c) for c in clients)
+            thumbs = {m["name"]: monitor_thumb(m["name"]) for m in mons} if need_thumbs else {}
+            seen = set()
+            for c in clients:
+                key = c["address"]
+                seen.add(key)
+                w = wins.setdefault(key, Win())
+                mon = next((m for m in mons if m["id"] == c["monitor"]), None)
+                if mon is None:
+                    continue
+                lx, ly = c["at"][0] - mon["x"], c["at"][1] - mon["y"]
+                geom = (c["at"][0], c["at"][1], c["size"][0], c["size"][1])
+                w.mon, w.local = mon["name"], (lx, ly, c["size"][0], c["size"][1])
+                w.pix = is_pixelated(c)
+                if w.pix:
+                    # chats and mail: always fully covered by a fresh pixelated picture
+                    if w.pending and w.pending.done():
+                        img = w.pending.result()
+                        w.pending = None
+                        if img:
+                            w.ver += 1
+                            Shared.images[f"{key[2:]}-{w.ver}"] = img
+                            Shared.images.pop(f"{key[2:]}-{w.ver - 3}", None)
+                    if w.pending is None:
+                        w.pending = pool.submit(pixelated, geom)
+                    continue
+                if thumbs.get(mon["name"]) is None:
+                    continue
+                if w.pending and w.pending.done():
+                    res = w.pending.result()
+                    w.pending = None
+                    if res is not None:
+                        w.boxes = res
+                        if w.pending_gen == w.gen:
+                            w.cover = False
+                t = crop(thumbs[mon["name"]], lx, ly, c["size"][0], c["size"][1])
+                if t != w.thumb:
+                    if changed_share(t, w.thumb) > BIG_CHANGE:
+                        w.gen += 1
+                        if w.boxes:
+                            w.cover = True
+                    w.thumb = t
+                    w.dirty = True
+                if w.pending is None and w.dirty:
+                    w.dirty = False
+                    w.pending_gen = w.gen
+                    w.pending = pool.submit(ocr_boxes, geom, matcher)
+            for key in list(wins):
+                if key not in seen:
+                    del wins[key]
+
+            by_mon = {}
+            for c in clients:
+                key = c["address"]
+                w = wins.get(key)
+                if not w or w.local is None:
+                    continue
+                lx, ly, ww, wh = w.local
+                if w.pix:
+                    box = {"x": lx, "y": ly, "w": ww, "h": wh, "key": "p" + key[2:]}
+                    if w.ver:
+                        box["img"] = f"/px/{key[2:]}-{w.ver}.png"
+                    else:
+                        box["full"] = True
+                    by_mon.setdefault(w.mon, []).append(box)
+                elif w.cover or w.boxes is None:
+                    by_mon.setdefault(w.mon, []).append({"x": lx, "y": ly, "w": ww, "h": wh, "full": True,
+                                                         "key": "c" + key[2:]})
+                else:
+                    for i, b in enumerate(w.boxes):
+                        by_mon.setdefault(w.mon, []).append({"x": lx + b[0], "y": ly + b[1], "w": b[2], "h": b[3],
+                                                             "key": f"o{key[2:]}-{round(lx + b[0])}-{round(ly + b[1])}-{i}"})
+            current = layout.to_canvas(by_mon)
+            now = time.time()
+            for b in current:
+                b["key"] = b.get("key") or f"{b['x']}-{b['y']}"
+            shown = {b["key"] + f"@{b['x']},{b['y']},{b['w']},{b['h']}": b for b in current}
+            for k, b in shown.items():
+                linger[k] = (b, now + hold)
+            for k in [k for k, (_, exp) in linger.items() if exp < now]:
+                del linger[k]
+            out = []
+            for k, (b, _) in linger.items():
+                if k not in shown:          # gone from the screen, still on OBS's delayed picture
+                    b = dict(b, key=k)
+                out.append(b)
+            Shared.boxes = json.dumps({"boxes": out})
+            wake.wait(INTERVAL)
+            wake.clear()
+    finally:
+        layout.cleanup()
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    try:
+        loop()
+    finally:
+        Shared.boxes = json.dumps({"boxes": []})
+        time.sleep(0.3)  # let the OBS page pick up the empty list before we go
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    for tool in ("grim", "tesseract", "hyprctl"):
+        if not shutil.which(tool):
+            sys.exit(f"recmode-mask: {tool} is missing")
+    main()

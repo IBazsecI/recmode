@@ -1,0 +1,18 @@
+/* Only active while <html> has .recmode-on (set by content.js). */
+html.recmode-on .recmode-mask {
+  background: #262626 !important; color: transparent !important; text-shadow: none !important;
+  border-radius: 3px !important; -webkit-text-fill-color: transparent !important; user-select: none !important;
+}
+html.recmode-on .recmode-mask * { visibility: hidden !important; }
+html.recmode-on input[type="password"],
+html.recmode-on input[autocomplete^="cc-"],
+html.recmode-on input.recmode-mask-input {
+  color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important;
+  background: #262626 !important; caret-color: #999 !important;
+}
+html.recmode-on.recmode-block body { visibility: hidden !important; }
+html.recmode-on.recmode-block::before {
+  content: var(--recmode-text, "🔒 Hidden by recmode");
+  position: fixed; inset: 0; z-index: 2147483647; display: flex; align-items: center; justify-content: center;
+  background: #141414; color: #d9d4cc; font: 600 26px/1.4 system-ui, sans-serif; text-align: center; padding: 24px;
+}

@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-VERSION="0.1.1"
+VERSION="0.3.0"
 SPECIAL="special:recmode"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/recmode"
@@ -24,12 +24,24 @@ HIDDEN="$STATE_DIR/hidden.tsv"
 DND_BACKEND="$STATE_DIR/dnd-backend"
 INHIBIT_PID="$STATE_DIR/inhibit.pid"
 WATCH_PID="$STATE_DIR/watch.pid"
+MASK_PID="$STATE_DIR/mask.pid"
 
 # ---------------------------------------------------------------- defaults
 # Override any of these in ~/.config/recmode/config.sh
-HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|signal|org\.telegram\.desktop([._].*)?|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
-HIDE_TITLE_REGEX='(gmail|inbox|outlook|proton mail|whatsapp|messenger|1password|bitwarden|online banking|revolut|paypal)'
-HIDE_WINDOWS=1      # move matching windows out of sight
+# Blacked out in the recording: password managers and banks.
+HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc)$'
+HIDE_TITLE_REGEX='(1password|bitwarden|keepass|online banking|internetinė bankininkystė|revolut|paypal)'
+# Pixelated in the recording (viewers see you open it, nobody can read it): chats and mail.
+# Needs MASK_SCREEN=1; without it these windows are blacked out instead.
+PIXELATE_CLASS_REGEX='^(signal|org\.telegram\.desktop([._].*)?|telegramdesktop|discord|vesktop|slack|thunderbird|org\.gnome\.evolution|element|whatsapp.*)$'
+PIXELATE_TITLE_REGEX='(whatsapp|gmail|inbox|outlook|proton mail|messenger|instagram.*(direct|inbox|messages)|telegram web|discord)'
+HIDE_WINDOWS=1      # keep matching windows out of the recording
+HIDE_MODE=blackout  # blackout = you still see them, the recording shows black · move = move them off screen
+BROWSER_GUARD=0     # 1 = the recmode guard extension masks inside the browser, so browser windows stay visible
+MASK_SCREEN=0       # 1 = black out your words, emails, cards, IBANs from every app in the OBS recording (needs tesseract)
+DELAY_MS=300        # OBS shows the screen this late, so masks are always in place first (0 = off)
+NO_ANIMATIONS=1     # switch workspaces without sliding while recording, so nothing passes unmasked
+BROWSER_CLASS_REGEX='^(firefox|firefox-esr|librewolf|zen|floorp|waterfox|chromium|google-chrome|brave-browser|vivaldi-stable)$'
 WATCH=1             # also hide matching windows that open (or change title) while recording
 DND=1               # silence notifications
 STAY_AWAKE=1        # block screen lock / sleep while recording
@@ -81,20 +93,47 @@ move_window() {
 
 # Print "address<TAB>workspace<TAB>class<TAB>title" for every window that matches the rules.
 matching_windows() {
+  local b="" c=$HIDE_CLASS_REGEX t=$HIDE_TITLE_REGEX
+  [[ $BROWSER_GUARD == 1 ]] && b=$BROWSER_CLASS_REGEX
+  if [[ $MASK_SCREEN != 1 ]]; then   # no recording mask running: black out chats and mail too
+    [[ -n $PIXELATE_CLASS_REGEX ]] && c="(${c})|(${PIXELATE_CLASS_REGEX})"
+    [[ -n $PIXELATE_TITLE_REGEX ]] && t="(${t})|(${PIXELATE_TITLE_REGEX})"
+  fi
   hyprctl clients -j | jq -r \
-    --arg c "$HIDE_CLASS_REGEX" --arg t "$HIDE_TITLE_REGEX" --arg s "$SPECIAL" '
+    --arg c "$c" --arg t "$t" --arg s "$SPECIAL" --arg b "$b" '
     .[]
     | select(.workspace.name != $s)
     | select( (($c != "") and ((.class // "") | test($c; "i")))
-           or (($t != "") and ((.title // "") | test($t; "i"))) )
+           or (($t != "") and ((.title // "") | test($t; "i"))
+               and (($b == "") or (((.class // "") | test($b; "i")) | not))) )
     | [.address, .workspace.name, .class, (.title | gsub("[\t\n]"; " "))] | @tsv'
+}
+
+# Screen-share blackout: the window stays on your screen, recorders and screen shares get black.
+share_prop() { # <address> -> prints true/false
+  if lua_mode; then hyprctl getprop "address:$1" no_screen_share 2>/dev/null
+  else hyprctl getprop "address:$1" noscreenshare 2>/dev/null; fi
+}
+
+set_share_prop() { # <address> <0|1>
+  if lua_mode; then
+    hyprctl eval "hl.dispatch(hl.dsp.window.set_prop({ prop = 'no_screen_share', value = $2, window = 'address:$1' }))" >/dev/null
+  else
+    hyprctl setprop "address:$1" noscreenshare "$2" >/dev/null
+  fi
 }
 
 hide_window() { # <address> <workspace> [class] [title]
   local addr=$1 ws=$2
   grep -q "^${addr}"$'\t' "$HIDDEN" 2>/dev/null && return 0
-  printf '%s\t%s\n' "$addr" "$ws" >>"$HIDDEN"
-  move_window "$addr" "$SPECIAL"
+  if [[ $HIDE_MODE == blackout ]]; then
+    local was=0; [[ $(share_prop "$addr") == true* ]] && was=1
+    printf '%s\t%s\n' "$addr" "blackout:$was" >>"$HIDDEN"
+    set_share_prop "$addr" 1
+  else
+    printf '%s\t%s\n' "$addr" "$ws" >>"$HIDDEN"
+    move_window "$addr" "$SPECIAL"
+  fi
 }
 
 hide_all() {
@@ -107,10 +146,14 @@ hide_all() {
 restore_all() {
   [[ -s $HIDDEN ]] || { rm -f "$HIDDEN"; return 0; }
   local open addr ws
-  open=$(hyprctl clients -j | jq -r --arg s "$SPECIAL" '.[] | select(.workspace.name == $s) | .address')
+  open=$(hyprctl clients -j | jq -r '.[] | .address')
   while IFS=$'\t' read -r addr ws; do
     [[ -n $addr ]] || continue
-    grep -qx "$addr" <<<"$open" && move_window "$addr" "$ws"
+    grep -qx "$addr" <<<"$open" || continue
+    case $ws in
+      blackout:*) set_share_prop "$addr" "${ws#blackout:}" ;;   # back to what it was (some apps black out always)
+      *) move_window "$addr" "$ws" ;;
+    esac
   done <"$HIDDEN"
   rm -f "$HIDDEN"
 }
@@ -166,6 +209,11 @@ look_on() {
 
 look_off() { hyprctl reload >/dev/null; }
 
+anim_off() {
+  if lua_mode; then hyprctl eval "hl.config({ animations = { enabled = false } })" >/dev/null
+  else hyprctl keyword animations:enabled false >/dev/null; fi
+}
+
 # ---------------------------------------------------------------- watcher
 # Listens to Hyprland's event socket and hides private windows that appear while recording.
 watch_loop() {
@@ -186,28 +234,47 @@ watch_on() {
   echo $! >"$WATCH_PID"
 }
 
+# ---------------------------------------------------------------- screen mask
+mask_on() {
+  [[ $MASK_SCREEN == 1 ]] || return 0
+  local bin="${RECMODE_MASK_BIN:-$HOME/.local/share/recmode/mask/recmode-mask}"
+  [[ -x $bin ]] || { echo "recmode: screen mask not installed (run install.sh)" >&2; return 0; }
+  have tesseract && have grim || { echo "recmode: the recording mask needs tesseract and grim" >&2; return 0; }
+  local skip='^$'
+  # Firefox already masks inside the page (recmode guard), so do not OCR it twice.
+  [[ $BROWSER_GUARD == 1 ]] && skip='^(firefox|firefox-esr|librewolf|zen|floorp|waterfox)$'
+  RECMODE_MASK_SKIP_CLASS=$skip RECMODE_PIXELATE_CLASS=$PIXELATE_CLASS_REGEX \
+    RECMODE_PIXELATE_TITLE=$PIXELATE_TITLE_REGEX RECMODE_DELAY_MS=$DELAY_MS \
+    setsid "$bin" >>"$STATE_DIR/mask.log" 2>&1 &
+  echo $! >"$MASK_PID"
+}
+
 # ---------------------------------------------------------------- commands
 cmd_on() {
   [[ -f $ACTIVE ]] && { echo "recmode is already on"; return 0; }
   mkdir -p "$STATE_DIR"
   : >"$ACTIVE"
-  notify "Recording mode ON" "Private windows hidden · notifications silenced"
+  mask_on   # first, so every window is covered until it has been read
+  notify "Recording mode ON" "Private windows blacked out in the recording · notifications silenced"
   [[ $HIDE_WINDOWS == 1 ]] && hide_all
   [[ $CLEAN_LOOK == 1 ]]   && look_on
+  [[ $NO_ANIMATIONS == 1 && $MASK_SCREEN == 1 ]] && anim_off
   [[ $STAY_AWAKE == 1 ]]   && awake_on
   watch_on
   [[ $DND == 1 ]] && { sleep 1; dnd_on; }   # let the "ON" notification show first
   [[ -n $ON_HOOK ]] && bash -c "$ON_HOOK" || true
   local n=0; [[ -f $HIDDEN ]] && n=$(wc -l <"$HIDDEN")
-  echo "recmode on — $n window(s) hidden"
+  if [[ $HIDE_MODE == blackout ]]; then echo "recmode on — $n window(s) blacked out in the recording"
+  else echo "recmode on — $n window(s) hidden"; fi
 }
 
 cmd_off() {
   [[ -f $ACTIVE ]] || { echo "recmode is already off"; return 0; }
   kill_pidfile "$WATCH_PID"
   restore_all
-  [[ $CLEAN_LOOK == 1 ]] && look_off
+  [[ $CLEAN_LOOK == 1 || ( $NO_ANIMATIONS == 1 && $MASK_SCREEN == 1 ) ]] && look_off
   kill_pidfile "$INHIBIT_PID"
+  kill_pidfile "$MASK_PID"
   dnd_off
   rm -f "$ACTIVE"
   [[ -n $OFF_HOOK ]] && bash -c "$OFF_HOOK" || true

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>recmode guard</title>
+<style>
+  :root { --bg:#f6f4f0; --card:#fff; --ink:#1d1c1a; --mute:#6b665e; --line:#e2ddd4; --acc:#b3412e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141414; --card:#1d1d1d; --ink:#ece7df; --mute:#9c958a; --line:#2e2e2e; --acc:#e07a5f; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 24px; margin: 0 0 4px; } p.lead { color: var(--mute); margin: 0 0 24px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  h2 { font-size: 16px; margin: 0 0 4px; } .hint { color: var(--mute); font-size: 13px; margin: 0 0 10px; }
+  textarea { width: 100%; min-height: 110px; padding: 10px; border-radius: 8px; border: 1px solid var(--line);
+             background: var(--bg); color: var(--ink); font: 14px/1.5 ui-monospace, monospace; }
+  input[type=text] { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: inherit; }
+  label.row { display: flex; gap: 10px; align-items: center; padding: 4px 0; }
+  .bar { position: sticky; bottom: 0; padding: 12px 0; background: var(--bg); display: flex; gap: 12px; align-items: center; }
+  button { background: var(--acc); color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font: 600 15px system-ui; cursor: pointer; }
+  #saved { color: var(--mute); }
+</style>
+</head>
+<body>
+<main>
+  <h1>recmode guard</h1>
+  <p class="lead">While recmode is on, this masks your private details on every page and hides bank and payment pages.
+     Your list stays in this browser profile. Nothing is sent anywhere.</p>
+
+  <section>
+    <h2>Your private words</h2>
+    <p class="hint">One per line: your full name, home address, personal code, customer or account numbers. Matching is not case-sensitive.</p>
+    <textarea id="words" placeholder="Jane Doe&#10;Main Street 12&#10;123456789"></textarea>
+  </section>
+
+  <section>
+    <h2>Always mask</h2>
+    <label class="row"><input type="checkbox" id="maskEmails"> Every email address</label>
+    <label class="row"><input type="checkbox" id="maskCards"> Card numbers</label>
+    <label class="row"><input type="checkbox" id="maskIban"> IBANs</label>
+    <label class="row"><input type="checkbox" id="maskPhones"> Phone numbers that start with +</label>
+  </section>
+
+  <section>
+    <h2>Hide the whole page</h2>
+    <p class="hint">Domains (subdomains included), one per line.</p>
+    <textarea id="blockSites"></textarea>
+    <p class="hint" style="margin-top:12px">…or when the address contains one of these words:</p>
+    <textarea id="blockKeywords" style="min-height:80px"></textarea>
+    <label class="row"><input type="checkbox" id="blockPaymentForms"> Also hide any page that shows card-number fields</label>
+    <p class="hint" style="margin-top:12px">Text shown instead of the page:</p>
+    <input type="text" id="blockText">
+  </section>
+
+  <section>
+    <h2>When</h2>
+    <label class="row"><input type="checkbox" id="alwaysOn"> Guard all the time, not only while recmode is on</label>
+    <p class="hint" id="status"></p>
+  </section>
+
+  <div class="bar"><button id="save">Save</button><span id="saved"></span></div>
+</main>
+<script src="defaults.js"></script>
+<script src="options.js"></script>
+</body>
+</html>

@@ -10,7 +10,19 @@ HIDE_CLASS_REGEX='^(1password|bitwarden|keepassxc|org\.keepassxc\.keepassxc|sign
 # a browser window showing your inbox or your bank.
 HIDE_TITLE_REGEX='(gmail|inbox|outlook|proton mail|whatsapp|messenger|1password|bitwarden|online banking|revolut|paypal)'
 
-HIDE_WINDOWS=1   # move matching windows out of sight
+HIDE_WINDOWS=1   # keep matching windows out of the recording
+HIDE_MODE=blackout  # blackout: you still see them, OBS and screen shares get black · move: move them off screen
+
+# Using the recmode guard browser extension? Then set this to 1: browser windows stay on screen
+# and the extension masks your details inside the page instead of hiding the whole window.
+BROWSER_GUARD=0
+
+# Black out private text from every app (mail, chat, terminal...) in the OBS recording only.
+# Your screen stays as it is. Needs tesseract and obs-websocket enabled (see README).
+# Put your own words (name, address, account numbers) in ~/.config/recmode/words.txt.
+# New windows are covered in the recording until read; text that appears in an
+# already-open window can show for about half a second before it is covered.
+MASK_SCREEN=0
 WATCH=1          # keep hiding matching windows that open while recording (needs socat)
 DND=1            # silence notifications (mako, swaync, dunst, fnott, Omarchy)
 STAY_AWAKE=1     # no screen lock or sleep while recording (systemd-inhibit)

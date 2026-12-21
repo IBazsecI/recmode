@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "recmode guard",
+  "version": "0.2.0",
+  "description": "Masks your name, emails, card numbers and IBANs, and hides bank and payment pages while recmode is on.",
+  "browser_specific_settings": {
+    "gecko": { "id": "recmode-guard@bazsec", "strict_min_version": "115.0" }
+  },
+  "permissions": ["nativeMessaging", "storage", "tabs", "<all_urls>"],
+  "background": { "scripts": ["defaults.js", "background.js"] },
+  "browser_action": { "default_title": "recmode guard: off" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "web_accessible_resources": []
+}

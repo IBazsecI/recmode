@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""recmode native messaging host: tells the recmode guard browser extension whether recmode is on.
+It only reads one file (the recmode state flag) and never receives page content."""
+import json, os, select, struct, sys
+
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "recmode")
+WORDS = os.path.join(CONF, "words.txt")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "recmode", "active")
+
+
+def send(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(struct.pack("<I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+
+def words():
+    try:
+        with open(WORDS, encoding="utf-8") as f:
+            return [w.strip() for w in f if w.strip() and not w.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
+last = None
+while True:
+    ready, _, _ = select.select([sys.stdin.buffer], [], [], 0.2)
+    if ready:
+        head = sys.stdin.buffer.read(4)
+        if len(head) < 4:
+            break  # browser closed the connection
+        sys.stdin.buffer.read(struct.unpack("<I", head)[0])  # message content is ignored
+        last = None  # answer every message with the current state
+    try:
+        wm = os.path.getmtime(WORDS)
+    except OSError:
+        wm = 0
+    now = (os.path.exists(STATE), wm)
+    if now != last:
+        send({"active": now[0], "words": words()})
+        last = now
